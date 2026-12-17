@@ -50,9 +50,13 @@ jobs:
       - name: Интеграция KernelSU-Next
         working-directory: kernel
         run: |
+          echo "Доступные ветки KernelSU-Next:"
+          git ls-remote --heads https://github.com/KernelSU-Next/KernelSU-Next.git \
+            | awk '{print $2}' | sed 's|refs/heads/||'
+
           KSU_BRANCH=$(git ls-remote --heads https://github.com/KernelSU-Next/KernelSU-Next.git \
             | awk '{print $2}' | sed 's|refs/heads/||' \
-            | grep -E '^(next-susfs|susfs|dev-susfs)$' | head -n 1)
+            | grep -i 'susfs' | head -n 1 || true)
           if [ -z "$KSU_BRANCH" ]; then
             KSU_BRANCH="next"
           fi
@@ -66,8 +70,27 @@ jobs:
             https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
           cp -r susfs4ksu/kernel_patches/fs/* kernel/fs/
           cp -r susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+
+          # Патч для самого ядра
           cd kernel
           patch -p1 --forward --fuzz=3 < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
+
+          # Если в KernelSU-Next нет встроенного SUSFS, накатываем патч для KSU
+          KSU_DIR=""
+          for d in KernelSU-Next KernelSU; do
+            if [ -d "$d/kernel" ]; then
+              KSU_DIR="$d"
+              break
+            fi
+          done
+          echo "Папка KSU: $KSU_DIR"
+          if [ -n "$KSU_DIR" ] && ! grep -q "KSU_SUSFS" "$KSU_DIR/kernel/Kconfig"; then
+            echo "Добавляем 10_enable_susfs_for_ksu.patch в $KSU_DIR..."
+            cd "$KSU_DIR"
+            patch -p1 --forward --fuzz=3 < ../../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch
+          else
+            echo "Поддержка KSU_SUSFS уже присутствует в Kconfig."
+          fi
 
       - name: Настройка dm1q_defconfig и фиксация vermagic
         working-directory: kernel
@@ -96,6 +119,7 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 dm1q_defconfig
           grep -E "CONFIG_KSU|CONFIG_LOCALVERSION_AUTO" out/.config
+          grep -q "^CONFIG_KSU_SUSFS=y" out/.config || { echo "ОШИБКА: CONFIG_KSU_SUSFS не включился в .config!"; exit 1; }
 
       - name: Компиляция Image
         if: ${{ !inputs.dry_run }}
