@@ -1,0 +1,134 @@
+name: Build LineageOS 24 dm1q Kernel (KSU-Next + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Ветка ядра LineageOS'
+        required: true
+        default: 'lineage-24.0'
+      scmversion:
+        description: 'Точный суффикс из uname -r (для совместимости с vendor_dlkm)'
+        required: true
+        default: '-g36ffdaa5a4e2'
+      dry_run:
+        description: 'Только проверка патчей и .config без компиляции'
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Установка зависимостей сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl dwarves flex git \
+            libelf-dev libncurses-dev libssl-dev lz4 python3 \
+            unzip xz-utils zip zstd
+
+      - name: Клонирование ядра LineageOS sm8550
+        run: |
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            https://github.com/LineageOS/android_kernel_samsung_sm8550.git kernel
+
+      - name: Загрузка AOSP Clang
+        run: |
+          mkdir -p clang
+          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+            | tar -xz -C clang
+
+      - name: Интеграция KernelSU-Next (dev-susfs)
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" \
+            | bash -s dev-susfs
+
+      - name: Интеграция SUSFS (gki-android13-5.15)
+        run: |
+          git clone --depth=1 -b gki-android13-5.15 \
+            https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          cp -r susfs4ksu/kernel_patches/fs/* kernel/fs/
+          cp -r susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+          cd kernel
+          patch -p1 --forward --fuzz=3 < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch
+
+      - name: Настройка dm1q_defconfig и фиксация vermagic
+        working-directory: kernel
+        run: |
+          # Фиксируем точный суффикс ядра, чтобы исключить -dirty
+          echo "${{ inputs.scmversion }}" > .scmversion
+
+          cat >> arch/arm64/configs/dm1q_defconfig << 'EOF'
+          # KernelSU & SUSFS
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          # Отключаем авто-добавление -dirty к версии ядра
+          CONFIG_LOCALVERSION_AUTO=n
+          EOF
+
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 dm1q_defconfig
+          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION_AUTO" out/.config
+
+      - name: Компиляция Image
+        if: ${{ !inputs.dry_run }}
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+          ls -lh out/arch/arm64/boot/Image
+
+      - name: Упаковка в AnyKernel3.zip
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/README.md ak3/modules ak3/patch ak3/ramdisk
+          cp kernel/out/arch/arm64/boot/Image ak3/Image
+
+          cat > ak3/anykernel.sh << 'EOF'
+          properties() { '
+          kernel.string=LineageOS 24 dm1q (KSU-Next + SUSFS)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=dm1q
+          device.name2=dm1qxxx
+          supported.versions=
+          '; }
+
+          block=/dev/block/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          cd ak3
+          zip -r9 "../AnyKernel3-dm1q-ksun-susfs-$(date +%Y%m%d).zip" *
+
+      - name: Загрузка артефакта
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-dm1q-ksun-susfs
+          path: AnyKernel3-dm1q-ksun-susfs-*.zip
