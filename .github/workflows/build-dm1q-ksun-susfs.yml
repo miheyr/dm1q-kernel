@@ -33,17 +33,32 @@ jobs:
           git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
             https://github.com/LineageOS/android_kernel_samsung_sm8550.git kernel
 
+      - name: Кэширование AOSP Clang
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: aosp-clang-r547379
+
       - name: Загрузка AOSP Clang
+        if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p clang
-          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+          curl -LSsf "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
             | tar -xz -C clang
 
-      - name: Интеграция KernelSU-Next (dev-susfs)
+      - name: Интеграция KernelSU-Next
         working-directory: kernel
         run: |
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" \
-            | bash -s dev-susfs
+          KSU_BRANCH=$(git ls-remote --heads https://github.com/KernelSU-Next/KernelSU-Next.git \
+            | awk '{print $2}' | sed 's|refs/heads/||' \
+            | grep -E '^(next-susfs|susfs|dev-susfs)$' | head -n 1)
+          if [ -z "$KSU_BRANCH" ]; then
+            KSU_BRANCH="next"
+          fi
+          echo "Выбрана ветка KernelSU-Next: $KSU_BRANCH"
+          curl -LSsf "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${KSU_BRANCH}/kernel/setup.sh" \
+            | bash -s "$KSU_BRANCH"
 
       - name: Интеграция SUSFS (gki-android13-5.15)
         run: |
@@ -57,7 +72,6 @@ jobs:
       - name: Настройка dm1q_defconfig и фиксация vermagic
         working-directory: kernel
         run: |
-          # Фиксируем точный суффикс ядра, чтобы исключить -dirty
           echo "${{ inputs.scmversion }}" > .scmversion
 
           cat >> arch/arm64/configs/dm1q_defconfig << 'EOF'
@@ -76,7 +90,6 @@ jobs:
           CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          # Отключаем авто-добавление -dirty к версии ядра
           CONFIG_LOCALVERSION_AUTO=n
           EOF
 
